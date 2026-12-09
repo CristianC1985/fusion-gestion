@@ -84,7 +84,7 @@ const SERVICIOS_CATALOGO = [
   {id:1,nombre:"Corte"},{id:2,nombre:"Brushing / Planchita"},{id:3,nombre:"Color / Tintura"},
   {id:4,nombre:"Keratina / Botox"},{id:5,nombre:"Alisado"},{id:6,nombre:"Manicuria"},
   {id:7,nombre:"Belleza de pies"},{id:8,nombre:"Decoloración / Mechas"},{id:9,nombre:"Lavado"},
-  {id:10,nombre:"Baño de crema"},{id:11,nombre:"Ampollas"},{id:12,nombre:"Depilación"},{id:13,nombre:"Venta de productos"},{id:14,nombre:"Otros"},
+  {id:10,nombre:"Baño de crema"},{id:11,nombre:"Ampollas"},
 ];
 const PROFESIONALES = ["Mirta Fernández","Rossana Fernández","Ariela Fernández","Celeste Córdoba","Cristian Coronel"];
 const MESES       = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
@@ -604,6 +604,42 @@ function ModalMovimiento({onClose,onSave,movimiento}) {
 }
 
 // ── VISTA CAJA ────────────────────────────────────────────────────────────────
+// ── HELPERS DE REPORTES ───────────────────────────────────────────────────────
+// Ingresos que salen solos de las visitas (un movimiento por cada forma de pago)
+function ingresosAutomaticos(clientes) {
+  const r = [];
+  clientes.forEach(c => (c.visitas || []).forEach(v => {
+    const pagos = v.pagos && v.pagos.length ? v.pagos : (v.pagado > 0 ? [{monto: v.pagado, metodo: v.metodoPago}] : []);
+    pagos.forEach((p, idx) => {
+      if (p.monto > 0) r.push({id: `v-${v.id}-${idx}`, tipo: "ingreso", concepto: `${c.nombre} — ${(v.servicios || []).map(s => s.nombre).join(", ")}`, monto: p.monto, metodo: p.metodo, fecha: v.fecha, categoria: "servicio", automatico: true});
+    });
+  }));
+  return r;
+}
+
+// Agrupa movimientos por mes: ingresos, egresos, ingresos por método y egresos por categoría
+function agruparPorMes(movimientos) {
+  const meses = {};
+  movimientos.forEach(x => {
+    if (!x || !x.fecha) return;
+    const k = x.fecha.slice(0, 7);
+    if (!meses[k]) meses[k] = {mes: k, ingresos: 0, egresos: 0, cantidad: 0, metodos: {efectivo: 0, tarjeta: 0, transferencia: 0, qr: 0}, categorias: {}};
+    const monto = Number(x.monto) || 0;
+    meses[k].cantidad += 1;
+    if (x.tipo === "ingreso") {
+      meses[k].ingresos += monto;
+      if (meses[k].metodos[x.metodo] !== undefined) meses[k].metodos[x.metodo] += monto;
+    } else {
+      meses[k].egresos += monto;
+      const cat = x.categoria || "otro";
+      meses[k].categorias[cat] = (meses[k].categorias[cat] || 0) + monto;
+    }
+  });
+  return Object.values(meses).sort((a, b) => b.mes.localeCompare(a.mes));
+}
+
+const etiquetaMes = (k) => { const [y, m] = k.split("-"); return `${MESES[parseInt(m) - 1]} ${y}`; };
+
 function VistaCaja({clientes}) {
   const [movsNube,setMovs]=useColeccion("gestion_caja");
   const movs=useMemo(()=>movsNube||[],[movsNube]);
@@ -613,16 +649,7 @@ function VistaCaja({clientes}) {
   const POR_PAG_CAJA=10;
   const [desde,setDesde]=useState(()=>{const d=new Date();d.setDate(1);return d.toISOString().split("T")[0];});
   const [hasta,setHasta]=useState(hoyStr());
-  const ingAuto=useMemo(()=>{
-    const r=[];
-    clientes.forEach(c=>c.visitas.forEach(v=>{
-      const pagos = v.pagos && v.pagos.length ? v.pagos : (v.pagado>0 ? [{monto:v.pagado, metodo:v.metodoPago}] : []);
-      pagos.forEach((p,idx)=>{
-        if(p.monto>0) r.push({id:`v-${v.id}-${idx}`,tipo:"ingreso",concepto:`${c.nombre} — ${v.servicios.map(s=>s.nombre).join(", ")}`,monto:p.monto,metodo:p.metodo,fecha:v.fecha,categoria:"servicio",automatico:true});
-      });
-    }));
-    return r;
-  },[clientes]);
+  const ingAuto=useMemo(()=>ingresosAutomaticos(clientes),[clientes]);
   const todos=useMemo(()=>[...ingAuto,...movs].filter(m=>m.fecha>=desde&&m.fecha<=hasta).sort((a,b)=>b.fecha.localeCompare(a.fecha)),[ingAuto,movs,desde,hasta]);
   const res=useMemo(()=>{const mt={efectivo:0,tarjeta:0,transferencia:0,qr:0};let ti=0,te=0;todos.forEach(m=>{if(m.tipo==="ingreso"){ti+=m.monto;if(mt[m.metodo]!==undefined)mt[m.metodo]+=m.monto;}else te+=m.monto;});return{mt,ti,te,neto:ti-te};},[todos]);
   const MI={efectivo:{label:"Efectivo",icon:"💵",color:"#34d399"},tarjeta:{label:"Tarjeta",icon:"💳",color:"#60a5fa"},transferencia:{label:"Transferencia",icon:"🏦",color:"#f59e0b"},qr:{label:"QR",icon:"📱",color:"#c084fc"}};
@@ -697,146 +724,180 @@ function VistaCaja({clientes}) {
 
 // ── SECCIÓN EFECTIVO DEL DÍA ──────────────────────────────────────────────────
 function SeccionEfectivoDia() {
-  const [registrosNube,setRegistros] = useColeccion("gestion_efectivo");
-  const registros = useMemo(()=>(registrosNube||[]).filter(r=>r&&typeof r.monto==="number"&&!isNaN(r.monto)),[registrosNube]);
-  const [fecha,setFecha]     = useState(hoyStr());
-  const [monto,setMonto]     = useState("");
-  const [nota,setNota]       = useState("");
-  const [editando,setEditando] = useState(null); // id del registro editando
-  const [expanded,setExpanded] = useState(true);
+  const mesActual = hoyStr().slice(0, 7);
+  const [registrosNube, setRegistros] = useColeccion("gestion_efectivo");
+  const registros = useMemo(() => (registrosNube || []).filter(r => r && r.fecha && typeof r.monto === "number" && !isNaN(r.monto)), [registrosNube]);
+  const [fecha, setFecha]       = useState(hoyStr());
+  const [monto, setMonto]       = useState("");
+  const [nota, setNota]         = useState("");
+  const [editando, setEditando] = useState(null);
+  const [expanded, setExpanded] = useState(true);
+  const [filtroMes, setFiltroMes] = useState(mesActual); // "" = todos los meses
+  const [pagina, setPagina]     = useState(1);
+  const POR_PAG = 10;
 
+  const mesesDisponibles = useMemo(() => {
+    const s = new Set(registros.map(r => r.fecha.slice(0, 7)));
+    s.add(mesActual);
+    return [...s].sort((a, b) => b.localeCompare(a));
+  }, [registros, mesActual]);
+
+  const registrosMes = useMemo(() => filtroMes ? registros.filter(r => r.fecha.startsWith(filtroMes)) : registros, [registros, filtroMes]);
+  const totalMes = registrosMes.reduce((a, r) => a + (Number(r.monto) || 0), 0);
+
+  const porFecha = useMemo(() => {
+    const map = {};
+    registrosMes.forEach(r => {
+      if (!map[r.fecha]) map[r.fecha] = {fecha: r.fecha, total: 0, registros: []};
+      map[r.fecha].total += Number(r.monto) || 0;
+      map[r.fecha].registros.push(r);
+    });
+    return Object.values(map).sort((a, b) => b.fecha.localeCompare(a.fecha));
+  }, [registrosMes]);
+
+  const totalPags = Math.max(1, Math.ceil(porFecha.length / POR_PAG));
+  const pag = Math.min(pagina, totalPags);
+  const diasPagina = porFecha.slice((pag - 1) * POR_PAG, pag * POR_PAG);
 
   const limpiarForm = () => { setMonto(""); setNota(""); setFecha(hoyStr()); setEditando(null); };
 
   const guardar = () => {
     const m = Number(monto);
-    if(!monto || isNaN(m) || m<=0) return alert("Ingresá un monto válido");
-    if(editando) {
-      setRegistros(p=>p.map(r=>r.id===editando ? {...r,fecha,monto:m,nota} : r));
+    if (!monto || isNaN(m) || m <= 0) return alert("Ingresá un monto válido");
+    if (editando) {
+      setRegistros(p => p.map(r => r.id === editando ? {...r, fecha, monto: m, nota} : r));
     } else {
-      setRegistros(p=>[{id:Date.now(),fecha,monto:m,nota}, ...p]);
+      setRegistros(p => [{id: Date.now(), fecha, monto: m, nota}, ...p]);
     }
+    if (filtroMes) setFiltroMes(fecha.slice(0, 7)); // para ver enseguida lo que se guardó
+    setPagina(1);
     limpiarForm();
   };
 
-  const iniciarEdicion = (r) => {
-    setEditando(r.id);
-    setFecha(r.fecha);
-    setMonto(String(r.monto));
-    setNota(r.nota||"");
-  };
+  const iniciarEdicion = (r) => { setEditando(r.id); setFecha(r.fecha); setMonto(String(r.monto)); setNota(r.nota || ""); };
 
   const eliminar = (id) => {
-    if(window.confirm("¿Eliminar este registro?")) setRegistros(p=>p.filter(r=>r.id!==id));
+    if (window.confirm("¿Eliminar este registro?")) setRegistros(p => p.filter(r => r.id !== id));
   };
 
-  const totalAcumulado = registros.reduce((a,r)=>a+(Number(r.monto)||0), 0);
-
-  // Agrupar por fecha
-  const porFecha = useMemo(()=>{
-    const map = {};
-    registros.forEach(r=>{
-      if(!r||!r.fecha) return;
-      if(!map[r.fecha]) map[r.fecha] = {fecha:r.fecha, total:0, registros:[]};
-      map[r.fecha].total += Number(r.monto)||0;
-      map[r.fecha].registros.push(r);
-    });
-    return Object.values(map).sort((a,b)=>b.fecha.localeCompare(a.fecha));
-  },[registros]);
+  // Borra TODOS los registros de esta sección (solo efectivo guardado; no toca clientes ni caja)
+  const reestablecer = async () => {
+    const cantidad = (registrosNube || []).length;
+    if (cantidad === 0) return alert("No hay registros de efectivo para borrar.");
+    const txt = window.prompt(`Se van a borrar TODOS los registros de efectivo guardado (${cantidad} registros de todos los meses).\n\nLo ven todas las compañeras y no se puede deshacer. Antes conviene descargar un respaldo.\n\nEscribí BORRAR para confirmar:`);
+    if (txt !== "BORRAR") return;
+    try {
+      await borrarColeccion("gestion_efectivo");
+      setPagina(1);
+      limpiarForm();
+    } catch (err) {
+      alert("No se pudo borrar: " + err.message);
+    }
+  };
 
   return (
-    <div className="rounded-xl overflow-hidden mt-2" style={{border:"1px solid rgba(212,175,55,0.2)"}}>
-      {/* Header colapsable */}
-      <button onClick={()=>setExpanded(e=>!e)} className="w-full px-4 py-3 flex items-center justify-between"
-        style={{background:"rgba(212,175,55,0.08)"}}>
+    <div className="rounded-xl overflow-hidden mt-2" style={{border: "1px solid rgba(212,175,55,0.2)"}}>
+      <button onClick={() => setExpanded(e => !e)} className="w-full px-4 py-3 flex items-center justify-between"
+        style={{background: "rgba(212,175,55,0.08)"}}>
         <div className="flex items-center gap-2">
           <span className="text-lg">💵</span>
           <div className="text-left">
             <p className="text-sm font-bold text-white">Guardado de efectivo</p>
             <p className="text-xs text-zinc-500">
-              Total acumulado: <span className="text-amber-400 font-semibold">{fmt(totalAcumulado)}</span>
-              <span className="text-zinc-600 ml-2">({porFecha.length} día{porFecha.length!==1?"s":""})</span>
+              {filtroMes ? etiquetaMes(filtroMes) : "Todos los meses"}: <span className="text-amber-400 font-semibold">{fmt(totalMes)}</span>
+              <span className="text-zinc-600 ml-2">({porFecha.length} día{porFecha.length !== 1 ? "s" : ""})</span>
             </p>
           </div>
         </div>
-        <span className="text-zinc-500 text-lg">{expanded?"▾":"▸"}</span>
+        <span className="text-zinc-500 text-lg">{expanded ? "▾" : "▸"}</span>
       </button>
 
-      {expanded&&(
-        <div className="p-4 space-y-4" style={{background:"rgba(255,255,255,0.02)"}}>
+      {expanded && (
+        <div className="p-4 space-y-4" style={{background: "rgba(255,255,255,0.02)"}}>
 
           {/* Formulario */}
-          <div className="rounded-xl p-4 space-y-3" style={{background:"rgba(255,255,255,0.03)",border:"1px solid rgba(212,175,55,0.18)"}}>
-            <p className="text-xs text-amber-400/70 uppercase tracking-widest">
-              {editando ? "✏️ Editando registro" : "Registrar efectivo"}
-            </p>
+          <div className="rounded-xl p-4 space-y-3" style={{background: "rgba(255,255,255,0.03)", border: "1px solid rgba(212,175,55,0.18)"}}>
+            <p className="text-xs text-amber-400/70 uppercase tracking-widest">{editando ? "✏️ Editando registro" : "Registrar efectivo"}</p>
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs text-zinc-500 block mb-1">Fecha</label>
-                <input type="date" value={fecha} onChange={e=>setFecha(e.target.value)}
+                <input type="date" value={fecha} onChange={e => setFecha(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg text-sm text-white"
-                  style={{background:"rgba(255,255,255,0.06)",border:"1px solid rgba(212,175,55,0.25)"}}/>
+                  style={{background: "rgba(255,255,255,0.06)", border: "1px solid rgba(212,175,55,0.25)"}}/>
               </div>
               <div>
                 <label className="text-xs text-zinc-500 block mb-1">Monto ($)</label>
-                <input type="number" value={monto} onChange={e=>setMonto(e.target.value)}
-                  placeholder="0" className="w-full px-3 py-2 rounded-lg text-sm text-white"
-                  style={{background:"rgba(255,255,255,0.06)",border:"1px solid rgba(212,175,55,0.25)"}}/>
+                <input type="number" value={monto} onChange={e => setMonto(e.target.value)} placeholder="0"
+                  className="w-full px-3 py-2 rounded-lg text-sm text-white"
+                  style={{background: "rgba(255,255,255,0.06)", border: "1px solid rgba(212,175,55,0.25)"}}/>
               </div>
             </div>
             <div>
               <label className="text-xs text-zinc-500 block mb-1">Nota (opcional)</label>
-              <input type="text" value={nota} onChange={e=>setNota(e.target.value)}
-                placeholder="Ej: caja del lunes, propinas..."
+              <input type="text" value={nota} onChange={e => setNota(e.target.value)} placeholder="Ej: caja del lunes, propinas..."
                 className="w-full px-3 py-2 rounded-lg text-sm text-white placeholder-zinc-600"
-                style={{background:"rgba(255,255,255,0.06)",border:"1px solid rgba(212,175,55,0.25)"}}/>
+                style={{background: "rgba(255,255,255,0.06)", border: "1px solid rgba(212,175,55,0.25)"}}/>
             </div>
             <div className="flex gap-2">
-              {editando&&(
+              {editando && (
                 <button onClick={limpiarForm} className="px-4 py-2 rounded-xl text-sm text-zinc-400"
-                  style={{background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.08)"}}>
-                  Cancelar
-                </button>
+                  style={{background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.08)"}}>Cancelar</button>
               )}
               <button onClick={guardar} className="flex-1 py-2 rounded-xl text-sm font-bold"
-                style={{background:"linear-gradient(135deg,#d4af37,#b8932a)",color:"#1a1a2e"}}>
+                style={{background: "linear-gradient(135deg,#d4af37,#b8932a)", color: "#1a1a2e"}}>
                 {editando ? "Guardar cambios" : "+ Guardar efectivo"}
               </button>
             </div>
           </div>
 
-          {/* Historial agrupado por día */}
-          {porFecha.length===0
-            ? <p className="text-sm text-zinc-600 text-center py-6">Sin registros aún</p>
-            : <div className="space-y-2">
-                {porFecha.map(d=>(
-                  <div key={d.fecha} className="rounded-xl overflow-hidden" style={{border:"1px solid rgba(255,255,255,0.06)"}}>
-                    {/* Encabezado del día */}
-                    <div className="flex items-center justify-between px-3 py-2.5"
-                      style={{background:"rgba(255,255,255,0.04)"}}>
-                      <span className="text-sm font-bold text-white">{fmtFecha(d.fecha)}</span>
-                      <span className="text-sm font-bold text-amber-400">{fmt(d.total)}</span>
-                    </div>
-                    {/* Registros del día */}
-                    {d.registros.map(r=>(
-                      <div key={r.id} className="flex items-center justify-between px-3 py-2"
-                        style={{borderTop:"1px solid rgba(255,255,255,0.04)"}}>
-                        <span className="text-xs text-zinc-400 flex-1">{r.nota||"—"}</span>
-                        <div className="flex items-center gap-2 ml-2 shrink-0">
-                          <span className="text-sm font-semibold text-emerald-400">{fmt(Number(r.monto)||0)}</span>
-                          <button onClick={()=>iniciarEdicion(r)}
-                            className="text-xs px-2 py-0.5 rounded-lg"
-                            style={{background:"rgba(212,175,55,0.15)",color:"#d4af37",border:"1px solid rgba(212,175,55,0.3)"}}>✏️</button>
-                          <button onClick={()=>eliminar(r.id)}
-                            className="text-xs px-2 py-0.5 rounded-lg"
-                            style={{background:"rgba(239,68,68,0.15)",color:"#f87171",border:"1px solid rgba(239,68,68,0.3)"}}>🗑️</button>
-                        </div>
+          {/* Filtro por mes */}
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-zinc-500">📅</span>
+            <select value={filtroMes} onChange={e => { setFiltroMes(e.target.value); setPagina(1); }}
+              className="flex-1 px-3 py-2 rounded-xl text-sm"
+              style={{background: "#1a1a2e", border: "1px solid rgba(212,175,55,0.25)", color: "#d4af37"}}>
+              {mesesDisponibles.map(m => <option key={m} value={m}>{etiquetaMes(m)}{m === mesActual ? " (actual)" : ""}</option>)}
+              <option value="">Todos los meses</option>
+            </select>
+          </div>
+
+          {/* Historial por día, paginado */}
+          {porFecha.length === 0
+            ? <p className="text-sm text-zinc-600 text-center py-6">Sin registros en {filtroMes ? etiquetaMes(filtroMes) : "ningún mes"}</p>
+            : <>
+                <div className="space-y-2">
+                  {diasPagina.map(d => (
+                    <div key={d.fecha} className="rounded-xl overflow-hidden" style={{border: "1px solid rgba(255,255,255,0.06)"}}>
+                      <div className="flex items-center justify-between px-3 py-2.5" style={{background: "rgba(255,255,255,0.04)"}}>
+                        <span className="text-sm font-bold text-white">{fmtFecha(d.fecha)}</span>
+                        <span className="text-sm font-bold text-amber-400">{fmt(d.total)}</span>
                       </div>
-                    ))}
-                  </div>
-                ))}
-              </div>
+                      {d.registros.map(r => (
+                        <div key={r.id} className="flex items-center justify-between px-3 py-2" style={{borderTop: "1px solid rgba(255,255,255,0.04)"}}>
+                          <span className="text-xs text-zinc-400 flex-1">{r.nota || "—"}</span>
+                          <div className="flex items-center gap-2 ml-2 shrink-0">
+                            <span className="text-sm font-semibold text-emerald-400">{fmt(Number(r.monto) || 0)}</span>
+                            <button onClick={() => iniciarEdicion(r)} className="text-xs px-2 py-0.5 rounded-lg"
+                              style={{background: "rgba(212,175,55,0.15)", color: "#d4af37", border: "1px solid rgba(212,175,55,0.3)"}}>✏️</button>
+                            <button onClick={() => eliminar(r.id)} className="text-xs px-2 py-0.5 rounded-lg"
+                              style={{background: "rgba(239,68,68,0.15)", color: "#f87171", border: "1px solid rgba(239,68,68,0.3)"}}>🗑️</button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+                <Paginador total={porFecha.length} porPagina={POR_PAG} pagina={pag} onChange={setPagina}/>
+              </>
           }
+
+          {/* Reestablecer solo esta sección */}
+          <div className="pt-2 flex justify-end" style={{borderTop: "1px solid rgba(255,255,255,0.05)"}}>
+            <button onClick={reestablecer} className="text-xs px-3 py-1.5 rounded-lg"
+              style={{background: "rgba(239,68,68,0.1)", color: "#f87171", border: "1px solid rgba(239,68,68,0.2)"}}>
+              🔄 Reestablecer efectivo guardado
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -1095,6 +1156,147 @@ function NuevoValeForm({profInicial,onClose,onSave}) {
           className="flex-1 py-2.5 rounded-xl text-sm font-bold" style={{background:"linear-gradient(135deg, #d4af37, #b8932a)",color:"#1a1a2e"}}>Guardar vale</button>
       </div>
     </>
+  );
+}
+
+// ── VISTA REPORTES ────────────────────────────────────────────────────────────
+const METODOS_REPORTE = [["efectivo", "💵 Efectivo", "#34d399"], ["tarjeta", "💳 Tarjeta", "#60a5fa"], ["transferencia", "🏦 Transferencia", "#f59e0b"], ["qr", "📱 QR", "#c084fc"]];
+
+function VistaReportes({clientes}) {
+  const [movsNube] = useColeccion("gestion_caja");
+  const movs = useMemo(() => movsNube || [], [movsNube]);
+  const mesActual = hoyStr().slice(0, 7);
+  const anioActual = mesActual.slice(0, 4);
+  const [anio, setAnio] = useState(anioActual);
+  const [pagina, setPagina] = useState(1);
+  const [abiertos, setAbiertos] = useState(() => new Set([mesActual]));
+  const POR_PAG = 12;
+
+  const porMes = useMemo(() => agruparPorMes([...ingresosAutomaticos(clientes), ...movs]), [clientes, movs]);
+
+  const anios = useMemo(() => {
+    const s = new Set(porMes.map(m => m.mes.slice(0, 4)));
+    s.add(anioActual);
+    return [...s].sort((a, b) => b.localeCompare(a));
+  }, [porMes, anioActual]);
+
+  const mesesFiltrados = anio === "todos" ? porMes : porMes.filter(m => m.mes.startsWith(anio));
+  const totales = mesesFiltrados.reduce((a, m) => ({ingresos: a.ingresos + m.ingresos, egresos: a.egresos + m.egresos}), {ingresos: 0, egresos: 0});
+  const maxBarra = Math.max(1, ...mesesFiltrados.map(m => Math.max(m.ingresos, m.egresos)));
+
+  const totalPags = Math.max(1, Math.ceil(mesesFiltrados.length / POR_PAG));
+  const pag = Math.min(pagina, totalPags);
+  const mesesPagina = mesesFiltrados.slice((pag - 1) * POR_PAG, pag * POR_PAG);
+
+  const toggle = (k) => setAbiertos(prev => { const n = new Set(prev); n.has(k) ? n.delete(k) : n.add(k); return n; });
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-bold text-white">Reportes</h2>
+          <p className="text-xs text-zinc-500 uppercase tracking-widest">Ingresos y egresos por mes</p>
+        </div>
+        <select value={anio} onChange={e => { setAnio(e.target.value); setPagina(1); }}
+          className="px-3 py-2 rounded-xl text-sm"
+          style={{background: "#1a1a2e", border: "1px solid rgba(212,175,55,0.25)", color: "#d4af37"}}>
+          {anios.map(a => <option key={a} value={a}>{a}</option>)}
+          <option value="todos">Todos los años</option>
+        </select>
+      </div>
+
+      {/* Totales del período */}
+      <div className="grid grid-cols-3 gap-3">
+        {[
+          {label: "Ingresos", valor: fmt(totales.ingresos), color: "#34d399", icon: "📈"},
+          {label: "Egresos", valor: fmt(totales.egresos), color: "#f87171", icon: "📉"},
+          {label: "Neto", valor: fmtSaldo(totales.ingresos - totales.egresos), color: totales.ingresos - totales.egresos >= 0 ? "#34d399" : "#f87171", icon: "💼"},
+        ].map(s => (
+          <div key={s.label} className="rounded-xl p-3 text-center" style={{background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)"}}>
+            <div className="text-xl mb-1">{s.icon}</div>
+            <div className="text-sm font-bold" style={{color: s.color}}>{s.valor}</div>
+            <div className="text-xs text-zinc-500">{s.label}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Un bloque por mes */}
+      {mesesFiltrados.length === 0
+        ? <p className="text-sm text-zinc-600 text-center py-10">Sin movimientos en {anio === "todos" ? "ningún año" : anio}</p>
+        : <>
+            <div className="space-y-2">
+              {mesesPagina.map(m => {
+                const abierto = abiertos.has(m.mes);
+                const neto = m.ingresos - m.egresos;
+                const cats = Object.entries(m.categorias).sort((a, b) => b[1] - a[1]);
+                return (
+                  <div key={m.mes} className="rounded-xl overflow-hidden" style={{border: "1px solid rgba(255,255,255,0.07)"}}>
+                    <button onClick={() => toggle(m.mes)} className="w-full px-4 py-3 text-left" style={{background: abierto ? "rgba(212,175,55,0.08)" : "rgba(255,255,255,0.03)"}}>
+                      <div className="flex items-center justify-between mb-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-zinc-500">{abierto ? "▾" : "▸"}</span>
+                          <div>
+                            <p className="text-sm font-bold text-white">{etiquetaMes(m.mes)}</p>
+                            <p className="text-xs text-zinc-600">{m.cantidad} movimiento{m.cantidad !== 1 ? "s" : ""}</p>
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <p className="text-xs text-zinc-500">Neto</p>
+                          <p className="text-sm font-bold" style={{color: neto >= 0 ? "#34d399" : "#f87171"}}>{fmtSaldo(neto)}</p>
+                        </div>
+                      </div>
+                      {[["Ingresos", m.ingresos, "#34d399"], ["Egresos", m.egresos, "#f87171"]].map(([lbl, val, col]) => (
+                        <div key={lbl} className="flex items-center gap-2 mt-1">
+                          <span className="text-[10px] uppercase tracking-wider text-zinc-500 w-14 shrink-0">{lbl}</span>
+                          <div className="flex-1 h-1.5 rounded-full" style={{background: "rgba(255,255,255,0.06)"}}>
+                            <div className="h-full rounded-full" style={{width: `${(val / maxBarra) * 100}%`, background: col}}/>
+                          </div>
+                          <span className="text-xs font-semibold w-24 text-right shrink-0" style={{color: col}}>{fmt(val)}</span>
+                        </div>
+                      ))}
+                    </button>
+
+                    {abierto && (
+                      <div className="px-4 py-3 space-y-3" style={{background: "rgba(255,255,255,0.02)", borderTop: "1px solid rgba(255,255,255,0.05)"}}>
+                        <div>
+                          <p className="text-xs uppercase tracking-widest text-amber-400/60 mb-2">Ingresos por método</p>
+                          <div className="grid grid-cols-2 gap-2">
+                            {METODOS_REPORTE.map(([k, lbl, col]) => (
+                              <div key={k} className="flex items-center justify-between rounded-lg px-3 py-2" style={{background: "rgba(255,255,255,0.03)", border: "1px solid rgba(255,255,255,0.06)"}}>
+                                <span className="text-xs text-zinc-400">{lbl}</span>
+                                <span className="text-xs font-bold" style={{color: col}}>{fmt(m.metodos[k])}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                        <div>
+                          <p className="text-xs uppercase tracking-widest text-amber-400/60 mb-2">Egresos por categoría</p>
+                          {cats.length === 0
+                            ? <p className="text-xs text-zinc-600">Sin egresos este mes</p>
+                            : <div className="space-y-1">
+                                {cats.map(([cat, val]) => (
+                                  <div key={cat} className="flex items-center justify-between rounded-lg px-3 py-1.5" style={{background: "rgba(239,68,68,0.06)"}}>
+                                    <span className="text-xs text-zinc-400">{cat.charAt(0).toUpperCase() + cat.slice(1)}</span>
+                                    <span className="text-xs font-bold text-red-400">{fmt(val)}</span>
+                                  </div>
+                                ))}
+                              </div>
+                          }
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <Paginador total={mesesFiltrados.length} porPagina={POR_PAG} pagina={pag} onChange={setPagina}/>
+          </>
+      }
+
+      <p className="text-xs text-zinc-600 text-center">
+        Incluye los ingresos por visitas y los movimientos cargados en Caja. No incluye vales de profesionales ni pagos a proveedores.
+      </p>
+    </div>
   );
 }
 
@@ -1681,7 +1883,7 @@ function AppGestion({usuario}) {
         {/* Tabs */}
         {!clienteActualizado&&(
           <div className="flex gap-2 mb-6 flex-wrap">
-            {[["clientes","👤 Clientes"],["caja","💰 Caja"],["calendario","📅 Calendario"],["profesionales","💈 Profesionales"],["proveedores","🏪 Proveedores"]].map(([v,lbl])=>(
+            {[["clientes","👤 Clientes"],["caja","💰 Caja"],["calendario","📅 Calendario"],["profesionales","💈 Profesionales"],["proveedores","🏪 Proveedores"],["reportes","📊 Reportes"]].map(([v,lbl])=>(
               <button key={v} onClick={()=>setPestana(v)}
                 className="px-4 py-2 rounded-xl text-sm font-bold transition-all"
                 style={{background:pestana===v?"linear-gradient(135deg, #d4af37, #b8932a)":"rgba(255,255,255,0.04)",border:pestana===v?"none":"1px solid rgba(255,255,255,0.08)",color:pestana===v?"#1a1a2e":"#71717a"}}>
@@ -1809,6 +2011,7 @@ function AppGestion({usuario}) {
         {pestana==="calendario"&&!clienteActualizado&&<VistaCalendario clientes={clientes}/>}
         {pestana==="profesionales"&&!clienteActualizado&&<VistaProfesionales/>}
         {pestana==="proveedores"&&!clienteActualizado&&<VistaProveedores/>}
+        {pestana==="reportes"&&!clienteActualizado&&<VistaReportes clientes={clientes}/>}
       </div>
 
       {modal==="nuevoCliente"  &&<ModalCliente onClose={()=>setModal(null)} onSave={agregarCliente} clientesExistentes={clientes}/>}
